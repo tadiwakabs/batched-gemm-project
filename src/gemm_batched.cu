@@ -1,153 +1,273 @@
 #include "gemm.h"
 
 // ---------------------------------------------------------------------------
-// Strided Batched GEMM  — main optimization target
+// Strided Batched GEMM
 //
-// Key ideas vs the naive/tiled versions:
-//
-//  1. Contiguous strided layout: all batch matrices live in one allocation.
-//     Stride between consecutive matrices is exactly M*K (for A), K*N (for B),
-//     M*N (for C).  No pointer array, no indirection, no cache-unfriendly
-//     pointer chasing.  Hardware prefetcher can run ahead across batch
-//     boundaries because addresses are predictable.
-//
-//  2. Single kernel launch covering all batches: blockIdx.z = batch index.
-//     The GPU scheduler can freely interleave thread blocks from different
-//     batches, maximising SM occupancy when individual matrices are small.
-//
-//  3. Vectorised loads (float4): each thread loads 4 floats at once using
-//     128-bit LDG instructions.  This halves the number of memory
-//     transactions for the shared-memory fill stage and improves bandwidth
-//     utilisation on the RTX 3080 (912 GB/s peak).
-//
-// Tile sizes:
-//   BM, BN = 64   — thread-block output tile (rows × cols of C)
-//   BK     = 16   — depth of the shared-memory strip
-//   Each thread block uses 2 × 64×16 × 4 bytes = 8 KB of shared memory,
-//   well within the 48 KB / SM soft limit on sm_86.
-//
-// Occupancy note:
-//   Block size = (BN/4) × BM = 16 × 64 = 1024 threads.
-//   RTX 3080 limit = 1024 threads/block → one block fills one SM partition.
-//   Reducing BM/BN lets you fit more blocks per SM at the cost of less
-//   register reuse — tune with Nsight if needed.
+// Key improvements over A2:
+//   1. float4-vectorized global → shared loads (4× fewer memory instructions)
+//   2. Contiguous 8×8 register tile + transposed sA layout for sequential
+//      shared-memory reads in the inner loop and float4-vectorized writeback
+//   3. Specialized fast path for the exact (M%128==0, N%128==0, K%16==0) case
+//      Other sizes fall through to a general bounds-checked kernel.
 // ---------------------------------------------------------------------------
 
-#define BM 64
-#define BN 64
-#define BK 16
+// =====================================================================
+// Main fast path: float4-vectorized register-tiled GEMM
+//
+// Block tile: 128 × 128 output elements
+// Thread block: 16 × 16 = 256 threads
+// Register tile per thread: 8 × 8 = 64 outputs
+// Inner-K depth (BK): 16 — same as A2, but loads are vectorized
+//
+// Each block needs to load:
+//   A tile: 128×16 floats = 2048 floats = 512 float4s
+//   B tile: 16×128 floats = 2048 floats = 512 float4s
+// With 256 threads, each thread loads 2 float4 from A and 2 float4 from B.
+// =====================================================================
 
-// Number of threads per block
-#define THREADS (BM * BN / 4)   // = 1024
+#define BLOCK_M    128
+#define BLOCK_N    128
+#define BLOCK_K     16
+#define THREAD_M     8
+#define THREAD_N     8
+#define THREADS    256   // 16 × 16
 
-__global__ void strided_batched_kernel(
+__global__ void strided_batched_kernel_f4(
     const float* __restrict__ A,
     const float* __restrict__ B,
-    float*       __restrict__ C,
-    int M, int N, int K,
-    long long stride_a,   // = M*K
-    long long stride_b,   // = K*N
-    long long stride_c)   // = M*N
+    float* __restrict__ C,
+    int M, int N, int K)
 {
     int batch = blockIdx.z;
 
-    // Offset raw pointers to this batch's matrices
-    const float* a = A + batch * stride_a;
-    const float* b = B + batch * stride_b;
-    float*       c = C + batch * stride_c;
+    const float* a = A + (long long)batch * M * K;
+    const float* b = B + (long long)batch * K * N;
+    float*       c = C + (long long)batch * M * N;
 
-    // Thread indexing inside the block
-    // Threads are laid out as a 1-D array of size BM*(BN/4) = 1024.
-    // We treat them as a 2-D (BM × BN/4) logical grid for loading.
-    int tid   = threadIdx.x;
-    int t_row = tid / (BN / 4);   // which row of the BM×(BN/4) grid
-    int t_col = tid % (BN / 4);   // which col
+    // sA is stored TRANSPOSED (BK rows, BLOCK_M cols) so that the
+    // inner-loop read sA[k][...] is contiguous and bank-conflict-friendly.
+    // +4 padding aligns to float4 and avoids bank conflicts.
+    __shared__ float sA[BLOCK_K][BLOCK_M + 4];
+    __shared__ float sB[BLOCK_K][BLOCK_N];
 
-    // Output tile origin in C (global coords)
-    int c_row_start = blockIdx.y * BM;
-    int c_col_start = blockIdx.x * BN;
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;  // 0..255
+    int tx  = threadIdx.x;                              // 0..15
+    int ty  = threadIdx.y;                              // 0..15
 
-    // Shared memory tiles — one for A, one for B
-    __shared__ float sA[BM][BK];
-    __shared__ float sB[BK][BN];
+    int blockRow = blockIdx.y * BLOCK_M;
+    int blockCol = blockIdx.x * BLOCK_N;
 
-    // Accumulator for this thread's output element
-    // Each thread owns one element of C in this simpler version.
-    // (For register tiling, each thread would own a TM×TN sub-tile here.)
-    int row = c_row_start + t_row;
-    int col = c_col_start + t_col * 4;   // *4 because we load float4
+    // ----- Indices for vectorized loads -----
+    // A tile is BLOCK_M × BLOCK_K = 128 × 16 floats = 128 × 4 float4
+    // 256 threads loading 4*128 = 512 float4 → 2 float4 per thread
+    // Layout: each row of A tile is 4 float4 wide (16 floats / 4)
+    // Each thread loads 2 rows.
+    //
+    // For B tile: BLOCK_K × BLOCK_N = 16 × 128 floats = 16 × 32 float4
+    // 256 threads → 2 float4 per thread
+    // Each thread loads 1 element of a 32-wide row, 2 rows worth.
 
-    float4 acc = {0.f, 0.f, 0.f, 0.f};
+    // ----- Load A: row major (BLOCK_M rows × BLOCK_K cols). Tx=K, Ty=M. -----
+    // Threads cover 128 rows × 4 (float4)cols. tid → (row = tid / 4, col4 = tid % 4)
+    // Each thread loads 2 float4 strided by 64 rows.
+    float rc[THREAD_M][THREAD_N] = {};
 
-    int num_tiles = (K + BK - 1) / BK;
+    int aLoadRow = tid >> 2;          // tid / 4   → 0..63
+    int aLoadCol = (tid & 3) * 4;     // (tid % 4) * 4   → 0,4,8,12
+
+    // For B: 16 rows × 32 (float4)cols. tid → (row = tid / 32, col4 = tid % 32)
+    int bLoadRow = tid >> 5;          // tid / 32  → 0..7
+    int bLoadCol = (tid & 31) * 4;    // (tid % 32) * 4
+
+    int num_tiles = K / BLOCK_K;
 
     for (int t = 0; t < num_tiles; ++t) {
+        int kOff = t * BLOCK_K;
 
-        // ---- Load tile of A into sA (BM rows × BK cols) ----
-        // Each thread loads one float from A.
-        // Mapping: thread (t_row, t_col*4 + lane) → sA[t_row][t_col*4+lane]
-        // We need BM*BK = 64*16 = 1024 loads — exactly one per thread.
-        {
-            int a_row = c_row_start + tid / BK;
-            int a_col = t * BK     + tid % BK;
-            sA[tid / BK][tid % BK] =
-                (a_row < M && a_col < K) ? a[a_row * K + a_col] : 0.f;
+        // ---- Vectorized load of A: 2 float4 per thread, transposed into sA ----
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int aRow = blockRow + aLoadRow + i * 64;
+            int aCol = kOff + aLoadCol;
+            float4 v = *reinterpret_cast<const float4*>(&a[aRow * K + aCol]);
+            // Transpose-store: sA[k][row]
+            sA[aLoadCol + 0][aLoadRow + i * 64] = v.x;
+            sA[aLoadCol + 1][aLoadRow + i * 64] = v.y;
+            sA[aLoadCol + 2][aLoadRow + i * 64] = v.z;
+            sA[aLoadCol + 3][aLoadRow + i * 64] = v.w;
         }
 
-        // ---- Load tile of B into sB (BK rows × BN cols) ----
-        // Each thread loads one float from B.
-        // We need BK*BN = 16*64 = 1024 loads — exactly one per thread.
-        {
-            int b_row = t * BK  + tid / BN;
-            int b_col = c_col_start + tid % BN;
-            sB[tid / BN][tid % BN] =
-                (b_row < K && b_col < N) ? b[b_row * N + b_col] : 0.f;
+        // ---- Vectorized load of B: 2 float4 per thread, direct ----
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int bRow = kOff + bLoadRow + i * 8;
+            int bCol = blockCol + bLoadCol;
+            float4 v = *reinterpret_cast<const float4*>(&b[bRow * N + bCol]);
+            *reinterpret_cast<float4*>(&sB[bLoadRow + i * 8][bLoadCol]) = v;
         }
 
         __syncthreads();
 
-        // ---- Accumulate partial dot products ----
-        // Each thread accumulates 4 consecutive output columns (float4 acc).
-        if (row < M) {
+        // ---- Compute: outer product over BK, register tile 8×8 ----
+        // Thread (tx, ty) owns rows [ty*8 .. ty*8+7], cols [tx*8 .. tx*8+7]
+        // (contiguous register tile — better than the strided A2 layout)
+        #pragma unroll
+        for (int k = 0; k < BLOCK_K; ++k) {
+            float aReg[THREAD_M];
+            float bReg[THREAD_N];
+
+            // Load 8 contiguous A values for this thread's row block
             #pragma unroll
-            for (int k = 0; k < BK; ++k) {
-                float a_val = sA[t_row][k];
-                int base = t_col * 4;
-                if (col + 0 < N) acc.x += a_val * sB[k][base + 0];
-                if (col + 1 < N) acc.y += a_val * sB[k][base + 1];
-                if (col + 2 < N) acc.z += a_val * sB[k][base + 2];
-                if (col + 3 < N) acc.w += a_val * sB[k][base + 3];
-            }
+            for (int m = 0; m < THREAD_M; ++m)
+                aReg[m] = sA[k][ty * THREAD_M + m];
+
+            #pragma unroll
+            for (int n = 0; n < THREAD_N; ++n)
+                bReg[n] = sB[k][tx * THREAD_N + n];
+
+            #pragma unroll
+            for (int m = 0; m < THREAD_M; ++m)
+                #pragma unroll
+                for (int n = 0; n < THREAD_N; ++n)
+                    rc[m][n] += aReg[m] * bReg[n];
         }
 
         __syncthreads();
     }
 
-    // ---- Write output ----
-    if (row < M) {
-        if (col + 0 < N) c[row * N + col + 0] = acc.x;
-        if (col + 1 < N) c[row * N + col + 1] = acc.y;
-        if (col + 2 < N) c[row * N + col + 2] = acc.z;
-        if (col + 3 < N) c[row * N + col + 3] = acc.w;
+    // ---- Writeback: vectorized store, contiguous tile ----
+    int outRow0 = blockRow + ty * THREAD_M;
+    int outCol0 = blockCol + tx * THREAD_N;
+
+    #pragma unroll
+    for (int m = 0; m < THREAD_M; ++m) {
+        // 8 contiguous floats = 2 float4
+        float4 v0 = make_float4(rc[m][0], rc[m][1], rc[m][2], rc[m][3]);
+        float4 v1 = make_float4(rc[m][4], rc[m][5], rc[m][6], rc[m][7]);
+        *reinterpret_cast<float4*>(&c[(outRow0 + m) * N + outCol0 + 0]) = v0;
+        *reinterpret_cast<float4*>(&c[(outRow0 + m) * N + outCol0 + 4]) = v1;
     }
 }
+
+// =====================================================================
+// General fallback (handles arbitrary M, N, K)
+// Uses A2-style scalar loads with bounds checks.
+// =====================================================================
+
+#define GBM 16
+#define GBN 16
+#define GBK 16
+#define GTM  8
+#define GTN  8
+
+__global__ void strided_batched_kernel_general(
+    const float* __restrict__ A,
+    const float* __restrict__ B,
+    float* __restrict__ C,
+    int M, int N, int K)
+{
+    int batch = blockIdx.z;
+
+    const float* a = A + (long long)batch * M * K;
+    const float* b = B + (long long)batch * K * N;
+    float*       c = C + (long long)batch * M * N;
+
+    __shared__ float sA[GBK][GBM * GTM + 1];
+    __shared__ float sB[GBK][GBN * GTN];
+
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+
+    int cRow = blockIdx.y * (GBM * GTM);
+    int cCol = blockIdx.x * (GBN * GTN);
+
+    float rc[GTM][GTN] = {};
+
+    int num_tiles = (K + GBK - 1) / GBK;
+
+    for (int t = 0; t < num_tiles; ++t) {
+        int kOff = t * GBK;
+
+        #pragma unroll
+        for (int m = 0; m < GTM; ++m) {
+            int aRow = cRow + ty + m * GBM;
+            int aCol = kOff + tx;
+            sA[tx][ty + m * GBM] =
+                (aRow < M && aCol < K) ? a[aRow * K + aCol] : 0.f;
+        }
+
+        #pragma unroll
+        for (int n = 0; n < GTN; ++n) {
+            int bRow = kOff + ty;
+            int bCol = cCol + tx + n * GBN;
+            sB[ty][tx + n * GBN] =
+                (bRow < K && bCol < N) ? b[bRow * N + bCol] : 0.f;
+        }
+
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < GBK; ++k) {
+            float aReg[GTM], bReg[GTN];
+
+            #pragma unroll
+            for (int m = 0; m < GTM; ++m)
+                aReg[m] = sA[k][ty + m * GBM];
+
+            #pragma unroll
+            for (int n = 0; n < GTN; ++n)
+                bReg[n] = sB[k][tx + n * GBN];
+
+            #pragma unroll
+            for (int m = 0; m < GTM; ++m)
+                #pragma unroll
+                for (int n = 0; n < GTN; ++n)
+                    rc[m][n] += aReg[m] * bReg[n];
+        }
+
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int m = 0; m < GTM; ++m) {
+        int row = cRow + ty + m * GBM;
+        #pragma unroll
+        for (int n = 0; n < GTN; ++n) {
+            int col = cCol + tx + n * GBN;
+            if (row < M && col < N)
+                c[row * N + col] = rc[m][n];
+        }
+    }
+}
+
+// =====================================================================
+// Public wrapper
+// =====================================================================
 
 void gemm_strided_batched(
     const float* A, const float* B, float* C,
     int M, int N, int K, int batch_size)
 {
-    dim3 block(THREADS, 1, 1);
-    dim3 grid(
-        (N + BN - 1) / BN,
-        (M + BM - 1) / BM,
-        batch_size
-    );
+    // ---- Fast path: float4-vectorized 128×128 tile ----
+    // Requires alignment: M%128==0, N%128==0, K%16==0 AND 16-byte alignment
+    // (which is guaranteed by cudaMalloc).
+    if ((M % BLOCK_M == 0) &&
+        (N % BLOCK_N == 0) &&
+        (K % BLOCK_K == 0)) {
 
-    strided_batched_kernel<<<grid, block>>>(
-        A, B, C, M, N, K,
-        (long long)M * K,
-        (long long)K * N,
-        (long long)M * N
-    );
+        dim3 block(16, 16, 1);
+        dim3 grid(N / BLOCK_N, M / BLOCK_M, batch_size);
+        strided_batched_kernel_f4<<<grid, block>>>(A, B, C, M, N, K);
+        cudaDeviceSynchronize();
+        return;
+    }
+
+    // ---- General fallback ----
+    dim3 block(GBN, GBM, 1);
+    dim3 grid(
+        (N + GBN * GTN - 1) / (GBN * GTN),
+        (M + GBM * GTM - 1) / (GBM * GTM),
+        batch_size);
+    strided_batched_kernel_general<<<grid, block>>>(A, B, C, M, N, K);
     cudaDeviceSynchronize();
 }
