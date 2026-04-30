@@ -143,9 +143,10 @@ static void run_config(
 
     // ---- Run and optionally validate each kernel ----
     struct { const char* name; KernelFn fn; } kernels[] = {
-        { "naive",          gemm_naive_batched   },
-        { "tiled",          gemm_tiled_batched   },
-        { "strided_batched", gemm_strided_batched },
+        { "naive",           gemm_naive_batched    },
+        { "tiled",           gemm_tiled_batched    },
+        { "a2best",          gemm_a2_batched       },
+        { "strided_batched", gemm_strided_batched  },
     };
     int nk = sizeof(kernels) / sizeof(kernels[0]);
 

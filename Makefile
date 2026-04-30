@@ -7,6 +7,7 @@ LIBS     = -lcublas
 SRC = src/main.cu         \
       src/gemm_naive.cu   \
       src/gemm_tiled.cu   \
+      src/gemm_a2.cu  \
       src/gemm_batched.cu \
       src/cublas_ref.cu   \
       src/validate.cu

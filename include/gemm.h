@@ -32,6 +32,12 @@ void gemm_strided_batched(
     const float* A, const float* B, float* C,
     int M, int N, int K, int batch_size);
 
+// A2 best kernel: register tiling (TM=TN=8) from Assignment 2,
+// wrapped for batched use via blockIdx.z
+void gemm_a2_batched(
+    const float* A, const float* B, float* C,
+    int M, int N, int K, int batch_size);
+
 
 // cuBLAS reference wrapper (cublasGemmStridedBatched)
 void gemm_cublas_batched(
